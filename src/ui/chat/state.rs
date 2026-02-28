@@ -17,6 +17,36 @@ use crate::{
     },
 };
 
+const ONBOARDING_STEPS: [&str; 4] = [
+    "Welcome to Mars Ops. Start in the control panel to set voice pause and queue awareness.",
+    "Use the model selector and Send to dispatch commands. Queue status tracks in-flight tool calls.",
+    "Open the Mars map panel and click each active entity to inspect its mission role.",
+    "You are ready. Keep the guide open for context or dismiss it when you are comfortable.",
+];
+
+const ACTIVE_ENTITIES: [(&str, &str, &str); 4] = [
+    (
+        "Habitat-01",
+        "Nominal",
+        "Primary life support hub. Tracks crew load, oxygen reserves, and thermal stability.",
+    ),
+    (
+        "Rover-Astra",
+        "Surveying",
+        "Ground rover mapping mineral signatures and reporting route hazards.",
+    ),
+    (
+        "Orbiter-Relay",
+        "Linked",
+        "Orbital relay managing long-range uplink and packet prioritization.",
+    ),
+    (
+        "ISRU-Plant",
+        "Producing",
+        "In-situ resource unit generating fuel feedstock and water recovery metrics.",
+    ),
+];
+
 #[derive(Debug, Default, Clone)]
 pub struct State {
     messages: Vec<ChatMessage>,
@@ -26,17 +56,22 @@ pub struct State {
     available_models: Vec<ModelInfo>,
     available_tools: Vec<Tool>,
     pending_tool_calls: HashSet<String>,
+    voice_paused: bool,
+    show_onboarding: bool,
+    onboarding_step: usize,
+    selected_entity: usize,
 }
 
 impl State {
     pub fn new() -> (Self, Task<ChatAction>) {
         let state = State {
             awaiting_response: true,
+            show_onboarding: true,
             ..Default::default()
         };
         let task = Task::batch([
             Task::perform(load_models(), ChatAction::ModelsLoaded),
-            Task::perform(load_tools(), ChatAction::ToolsLoaaded),
+            Task::perform(load_tools(), ChatAction::ToolsLoaded),
         ]);
         (state, task)
     }
@@ -49,9 +84,14 @@ impl State {
             ChatAction::ModelSelected(model_name) => self.on_model_selected(model_name),
             ChatAction::ModelsLoaded(models) => self.on_models_loaded(models),
             ChatAction::UrlClicked(url) => self.on_url_clicked(url),
-            ChatAction::ToolsLoaaded(tools) => self.on_tools_loaded(tools),
+            ChatAction::ToolsLoaded(tools) => self.on_tools_loaded(tools),
             ChatAction::CallTool(tool_call) => self.on_tool_called(tool_call),
             ChatAction::ToolResponseReceived(response) => self.on_tool_response_received(response),
+            ChatAction::ToggleVoicePause => self.on_toggle_voice_pause(),
+            ChatAction::ResetVoicePause => self.on_reset_voice_pause(),
+            ChatAction::NextOnboardingStep => self.on_next_onboarding_step(),
+            ChatAction::DismissOnboarding => self.on_dismiss_onboarding(),
+            ChatAction::SelectActiveEntity(index) => self.on_select_active_entity(index),
         }
     }
 
@@ -101,7 +141,6 @@ impl State {
         if choices.is_empty() {
             self.messages
                 .push(Message::assistant("Error: No response from model.".to_string()).into());
-            self.input_value.clear();
             self.awaiting_response = false;
             return Task::none();
         }
@@ -193,10 +232,50 @@ impl State {
         Task::none()
     }
 
+    fn on_toggle_voice_pause(&mut self) -> Task<ChatAction> {
+        self.voice_paused = !self.voice_paused;
+        Task::none()
+    }
+
+    fn on_reset_voice_pause(&mut self) -> Task<ChatAction> {
+        self.voice_paused = false;
+        Task::none()
+    }
+
+    fn on_next_onboarding_step(&mut self) -> Task<ChatAction> {
+        if self.onboarding_step + 1 < ONBOARDING_STEPS.len() {
+            self.onboarding_step += 1;
+        }
+        Task::none()
+    }
+
+    fn on_dismiss_onboarding(&mut self) -> Task<ChatAction> {
+        self.show_onboarding = false;
+        Task::none()
+    }
+
+    fn on_select_active_entity(&mut self, index: usize) -> Task<ChatAction> {
+        if index < ACTIVE_ENTITIES.len() {
+            self.selected_entity = index;
+            if self.onboarding_step < 3 {
+                self.onboarding_step = 3;
+            }
+        }
+        Task::none()
+    }
+
     pub fn view<'a>(&'a self, theme: &'a Theme) -> Element<'a, ChatAction> {
-        let chat_window = column![self.build_message_list(theme), self.build_input_area(),]
+        let mut chat_window = column![self.build_control_panel(), self.build_input_area(),]
             .spacing(10)
             .padding(10);
+
+        if self.show_onboarding {
+            chat_window = chat_window.push(self.build_onboarding_guide());
+        }
+
+        chat_window = chat_window
+            .push(self.build_entity_map_panel())
+            .push(self.build_message_list(theme));
 
         container(chat_window)
             .width(Length::Fill)
@@ -264,15 +343,19 @@ impl State {
     }
 
     fn build_input_area(&self) -> Element<'_, ChatAction> {
-        row![
+        let input = if self.awaiting_response {
             text_input("Type a message...", &self.input_value)
-                .on_input_maybe(if self.awaiting_response {
-                    None
-                } else {
-                    Some(ChatAction::InputChanged)
-                })
+                .on_input_maybe(None::<fn(String) -> ChatAction>)
+                .width(Length::FillPortion(8))
+        } else {
+            text_input("Type a message...", &self.input_value)
+                .on_input(ChatAction::InputChanged)
                 .on_submit(ChatAction::SendMessage)
-                .width(Length::FillPortion(8)),
+                .width(Length::FillPortion(8))
+        };
+
+        row![
+            input,
             button("Send")
                 .on_press_maybe(if self.awaiting_response {
                     None
@@ -292,6 +375,116 @@ impl State {
         ]
         .spacing(10)
         .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn build_control_panel(&self) -> Element<'_, ChatAction> {
+        let voice_state = if self.voice_paused {
+            "Paused"
+        } else {
+            "Active"
+        };
+        let queue_count = self.pending_tool_calls.len();
+
+        container(
+            column![
+                text("Mars Control Panel").size(20),
+                row![
+                    button(text(format!("Voice State: {}", voice_state)))
+                        .on_press(ChatAction::ToggleVoicePause),
+                    button("Reset Voice Pause").on_press(ChatAction::ResetVoicePause),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!("User Queue: {} active tool call(s)", queue_count)),
+                    text(if self.awaiting_response {
+                        "Assistant status: Processing"
+                    } else {
+                        "Assistant status: Ready"
+                    }),
+                ]
+                .spacing(15)
+                .align_y(Alignment::Center),
+                text(
+                    "Tip: Use PAUSE Voice during review-heavy moments, then reset to resume live narration.",
+                ),
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding(12)
+        .into()
+    }
+
+    fn build_onboarding_guide(&self) -> Element<'_, ChatAction> {
+        let step_index = self.onboarding_step.min(ONBOARDING_STEPS.len() - 1);
+        let at_last_step = step_index + 1 >= ONBOARDING_STEPS.len();
+
+        container(
+            column![
+                text("Mars Mission Onboarding").size(20),
+                text(format!(
+                    "Step {}/{}",
+                    step_index + 1,
+                    ONBOARDING_STEPS.len()
+                )),
+                text(ONBOARDING_STEPS[step_index]),
+                row![
+                    button(if at_last_step {
+                        "Guide Complete"
+                    } else {
+                        "Next Guide Step"
+                    })
+                    .on_press_maybe(if at_last_step {
+                        None
+                    } else {
+                        Some(ChatAction::NextOnboardingStep)
+                    }),
+                    button("Dismiss Guide").on_press(ChatAction::DismissOnboarding),
+                ]
+                .spacing(10),
+                text(
+                    "Tooltip cue: Active entities on the map are clickable and reveal world-state context.",
+                ),
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding(12)
+        .into()
+    }
+
+    fn build_entity_map_panel(&self) -> Element<'_, ChatAction> {
+        let mut entity_buttons = row![].spacing(8).align_y(Alignment::Center);
+
+        for (index, entity) in ACTIVE_ENTITIES.iter().enumerate() {
+            let label = if index == self.selected_entity {
+                format!("> {}", entity.0)
+            } else {
+                entity.0.to_string()
+            };
+            entity_buttons = entity_buttons
+                .push(button(text(label)).on_press(ChatAction::SelectActiveEntity(index)));
+        }
+
+        let selected = ACTIVE_ENTITIES[self.selected_entity];
+
+        container(
+            column![
+                text("Mars World Map: Active Entities").size(20),
+                entity_buttons,
+                text(format!("Selected: {}", selected.0)),
+                text(format!("Status: {}", selected.1)),
+                text(format!("Intel: {}", selected.2)),
+                text(
+                    "Guide hint: Click each entity to build a complete understanding of what is happening in the world.",
+                ),
+            ]
+            .spacing(8),
+        )
+        .width(Fill)
+        .padding(12)
         .into()
     }
 }
@@ -333,6 +526,10 @@ mod tests {
             available_tools: vec![],
             awaiting_response: false,
             pending_tool_calls: HashSet::new(),
+            voice_paused: false,
+            show_onboarding: true,
+            onboarding_step: 0,
+            selected_entity: 0,
         };
 
         let message = ChatAction::SendMessage;
@@ -369,6 +566,10 @@ mod tests {
             available_tools: vec![],
             awaiting_response: false,
             pending_tool_calls: HashSet::new(),
+            voice_paused: false,
+            show_onboarding: true,
+            onboarding_step: 0,
+            selected_entity: 0,
         };
 
         let message = ChatAction::SendMessage;
@@ -414,6 +615,10 @@ mod tests {
             available_tools: vec![],
             awaiting_response: true,
             pending_tool_calls: HashSet::new(),
+            voice_paused: false,
+            show_onboarding: true,
+            onboarding_step: 0,
+            selected_entity: 0,
         };
 
         let response = ChatAction::ResponseReceived(CompletionResponse {
@@ -456,6 +661,10 @@ mod tests {
             available_tools: vec![],
             awaiting_response: true,
             pending_tool_calls: HashSet::new(),
+            voice_paused: false,
+            show_onboarding: true,
+            onboarding_step: 0,
+            selected_entity: 0,
         };
 
         let response = ChatAction::ResponseReceived(CompletionResponse {
@@ -486,5 +695,52 @@ mod tests {
         let _ = state.update(action);
 
         assert_eq!(state.selected_model, Some(model_name));
+    }
+
+    #[test]
+    fn test_voice_pause_toggle_and_reset() {
+        let mut state = State::default();
+
+        let _ = state.update(ChatAction::ToggleVoicePause);
+        assert!(state.voice_paused);
+
+        let _ = state.update(ChatAction::ResetVoicePause);
+        assert!(!state.voice_paused);
+    }
+
+    #[test]
+    fn test_onboarding_step_advances() {
+        let mut state = State::default();
+
+        let _ = state.update(ChatAction::NextOnboardingStep);
+        assert_eq!(state.onboarding_step, 1);
+    }
+
+    #[test]
+    fn test_select_entity_updates_selection() {
+        let mut state = State::default();
+
+        let _ = state.update(ChatAction::SelectActiveEntity(2));
+        assert_eq!(state.selected_entity, 2);
+        assert_eq!(state.onboarding_step, 3);
+    }
+
+    #[test]
+    fn test_select_entity_out_of_bounds_is_noop() {
+        let mut state = State {
+            selected_entity: 1,
+            onboarding_step: 1,
+            ..Default::default()
+        };
+
+        let _ = state.update(ChatAction::SelectActiveEntity(99));
+        assert_eq!(state.selected_entity, 1);
+        assert_eq!(state.onboarding_step, 1);
+    }
+
+    #[test]
+    fn test_new_state_shows_onboarding() {
+        let (state, _) = State::new();
+        assert!(state.show_onboarding);
     }
 }
